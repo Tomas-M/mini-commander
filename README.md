@@ -139,6 +139,7 @@ slax.org
 
 Press `Alt+A`, then `Alt+Enter` to insert the full path of the file under the
 cursor. These shortcuts do not add quotes or escapes; add them manually when needed.
+For any Alt shortcut, you can optionally press `Esc` and then the shortcut key within 300 ms.
 
 The command line handles a simple `cd` itself: `cd`, `cd ~`, `cd ..`, and quoted
 or escaped paths change the active panel. Compound shell commands such as

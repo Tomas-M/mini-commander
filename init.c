@@ -5,6 +5,26 @@
 
 SCREEN *screen = NULL;
 
+// Both terminal Alt sequences and the Esc prefix use these bindings.
+static const struct { const char *sequence; wint_t key; int result, code; } alt_keys[]={
+    {"\033s", 's', OK, KEY_ALT_s},
+    {"\033a", 'a', OK, KEY_ALT_a},
+    {"\033p", 'p', OK, KEY_ALT_p},
+    {"\033n", 'n', OK, KEY_ALT_n},
+    {"\033g", 'g', OK, KEY_ALT_g},
+    {"\033\n", '\n', OK, KEY_ALT_ENTER},
+    {"\033\r", '\r', OK, KEY_ALT_ENTER}
+};
+
+// Resolve the second key of an Esc chord using the registered Alt bindings.
+int alt_key_code(wint_t key, int result)
+{
+    if (result == KEY_CODE_YES && key == KEY_ENTER) { key='\n'; result=OK; }
+    for (size_t i=0; i < sizeof(alt_keys)/sizeof(*alt_keys); i++)
+        if (alt_keys[i].key == key && alt_keys[i].result == result) return alt_keys[i].code;
+    return 0;
+}
+
 void initialize_ncurses() {
     if (screen) return;
 
@@ -35,13 +55,8 @@ void init_screen() {
     raw();
     keypad(stdscr, TRUE);
     // Let wide-character input decode Alt and alternate function-key sequences.
-    define_key("\033s", KEY_ALT_s);
-    define_key("\033a", KEY_ALT_a);
-    define_key("\033p", KEY_ALT_p);
-    define_key("\033n", KEY_ALT_n);
-    define_key("\033g", KEY_ALT_g);
-    define_key("\033\n", KEY_ALT_ENTER);
-    define_key("\033\r", KEY_ALT_ENTER);
+    for (size_t i=0; i < sizeof(alt_keys)/sizeof(*alt_keys); i++)
+        define_key(alt_keys[i].sequence, alt_keys[i].code);
     define_key("\033[1~", KEY_HOME);
     define_key("\033[2~", KEY_IC);
     define_key("\033[4~", KEY_END);

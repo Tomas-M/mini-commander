@@ -145,6 +145,24 @@ void draw_text(WINDOW *win, int row, int x, const char *text, int start, int wid
     }
 }
 
+// ncurses has already waited up to ESCDELAY to recognize a terminal sequence.
+static int complete_escape(WINDOW *win)
+{
+    wint_t key;
+    int delay=wgetdelay(win);
+    wtimeout(win, 300-ESCDELAY);
+    int result=wget_wch(win, &key);
+    wtimeout(win, delay);
+    if (result == ERR || (result == OK && key == 27)) return 27;
+    int code=alt_key_code(key, result);
+    if (code) return code;
+
+    // Replay unrelated input after Esc; mouse events already have their own queue.
+    if (result == OK) unget_wch(key);
+    else if (key != KEY_MOUSE) ungetch(key);
+    return 27;
+}
+
 // Keep Unicode input separate from ncurses key codes, which overlap numerically.
 int read_text_key(WINDOW *win, char *text, MEVENT *mouse)
 {
@@ -156,6 +174,7 @@ int read_text_key(WINDOW *win, char *text, MEVENT *mouse)
     if (result == ERR) return ERR;
     if (result == KEY_CODE_YES && input == KEY_MOUSE) return getmouse(mouse) == OK ? KEY_MOUSE : ERR;
     if (result == KEY_CODE_YES) return noesc(input);
+    if (input == 27) return complete_escape(win);
     if (input == 127 || input == 8) return KEY_BACKSPACE;
     if (input < 32) return input;
     if (!iswprint(input)) return ERR;

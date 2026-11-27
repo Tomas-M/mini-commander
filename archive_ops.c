@@ -79,38 +79,36 @@ static int archive_parents(const Archive *archive, char *path)
     return 0;
 }
 
-// Extract selected regular entries to a private tree. Archive links are never followed.
-static int archive_materialize(const Archive *archive, const char *member, const char *path, mode_t mode)
+// Plan regular files and empty directories before streaming into the private stage.
+static int archive_materialize(const Archive *archive, const char *stage, const char *const *members)
 {
-    if (S_ISDIR(mode) && mkdir(path, 0755) < 0) return -1;
-    size_t prefix=strlen(member);
+    ArchiveOutput *outputs=calloc(archive->count, sizeof(*outputs));
+    if (!outputs) return -1;
+    size_t count=0;
+    int error=0;
     for (size_t i=0; i < archive->count; i++)
     {
         const ArchiveEntry *entry=&archive->entries[i];
-        if (!archive_contains(member, entry->path)) continue;
-        const char *suffix=entry->path+prefix;
-        if (!*suffix && S_ISDIR(entry->mode)) continue;
+        size_t member=0;
+        while (members[member] && !archive_contains(members[member], entry->path)) member++;
+        if (!members[member]) continue;
+        if (!S_ISREG(entry->mode) && !S_ISDIR(entry->mode)) { error=ENOTSUP; break; }
         char output[CMD_MAX];
-        if (*suffix)
-        {
-            if (archive_join(output, path, suffix+1) < 0) return -1;
-        }
-        else strcpy(output, path);
-        if (!S_ISREG(entry->mode) && !S_ISDIR(entry->mode)) { errno=ENOTSUP; return -1; }
+        if (archive_join(output, stage, entry->path) != 0) { error=errno; break; }
         char *slash=S_ISDIR(entry->mode) ? NULL : strrchr(output, '/');
         if (slash) *slash=0;
-        int error=mkdir_recursive(output, 0755);
-        if (error) { errno=error; return -1; }
+        error=mkdir_recursive(output, 0755);
+        if (error) break;
         if (!slash) continue;
         *slash='/';
-        int fd=open(output, O_WRONLY|O_CREAT|O_EXCL, (entry->mode&0777)|S_IRUSR);
-        if (fd < 0) return -1;
-        int result=archive_extract(archive, entry, fd);
-        error=result < 0 ? errno : 0;
-        if (entry->mtime) futimens(fd, (struct timespec[]) {{0, UTIME_OMIT}, {entry->mtime, 0}});
-        if (close(fd) < 0 && !error) error=errno;
-        if (error) { errno=error; return -1; }
+        char *path=strdup(output);
+        if (!path) { error=errno; break; }
+        outputs[count++]=(ArchiveOutput){entry,path};
     }
+    if (!error && archive_extract_batch(archive, outputs, count) != 0) error=errno;
+    for (size_t i=0; i<count; i++) free(outputs[i].path);
+    free(outputs);
+    if (error) { errno=error; return -1; }
     return 0;
 }
 
@@ -124,18 +122,59 @@ static int archive_on_path(const Archive *archive, const char *path)
     return contains || (stat(path, &info) == 0 && info.st_dev == archive->info.st_dev && info.st_ino == archive->info.st_ino);
 }
 
+typedef struct {
+    char *path;
+    struct stat info;
+    int entered;
+} ArchiveSource;
+
+typedef struct {
+    FileNode *file;
+    char *source, *target;
+    ArchiveSource *members;
+    size_t member_count, member_capacity;
+    int copied;
+} ArchiveTransfer;
+
+// Track each member copied during F6 so later changes do not get deleted.
+static int record_archive_source(ArchiveTransfer *item, const char *path, const struct stat *info)
+{
+    if (!item) return 0;
+    if (item->member_count == item->member_capacity)
+    {
+        if (item->member_capacity > SIZE_MAX/2/sizeof(*item->members)) { errno=ENOMEM; return -1; }
+        size_t capacity=item->member_capacity ? item->member_capacity*2 : 16;
+        ArchiveSource *members=realloc(item->members, capacity*sizeof(*members));
+        if (!members) return -1;
+        item->members=members;
+        item->member_capacity=capacity;
+    }
+    char *name=strdup(path);
+    if (!name) return -1;
+    item->members[item->member_count++]=(ArchiveSource){.path=name,.info=*info};
+    return 0;
+}
+
 // Packers may silently omit links or special files. A skipped child blocks the entire add.
 static int archive_copy_for_pack(const char *source, const char *target, operationContext *context)
 {
     struct stat info;
     if (lstat(source, &info) == 0)
     {
-        if (S_ISREG(info.st_mode)) return copy_operation(source, target, context);
-        if (S_ISDIR(info.st_mode))
+        if (S_ISREG(info.st_mode))
+        {
+            if (record_archive_source(context->data, source, &info) == 0)
+                return copy_operation(source, target, context);
+        }
+        else if (S_ISDIR(info.st_mode))
         {
             // Keep the staging directory writable until its children are copied.
-            if (mkdir(target, 0700) == 0) return OPERATION_RETRY_AFTER_CHILDS;
-            if (errno == EEXIST && chmod(target, (info.st_mode&0777)|0500) == 0) return OPERATION_OK;
+            if (mkdir(target, 0700) == 0)
+            {
+                if (record_archive_source(context->data, source, &info) == 0)
+                    return OPERATION_RETRY_AFTER_CHILDS;
+            }
+            else if (errno == EEXIST && chmod(target, (info.st_mode&0777)|0500) == 0) return OPERATION_OK;
         }
         else errno=ENOTSUP;
     }
@@ -143,125 +182,137 @@ static int archive_copy_for_pack(const char *source, const char *target, operati
     return OPERATION_SKIP;
 }
 
-// Resolve a single selection, stage its data as needed, and commit before removing its source.
-static int archive_transfer_item(const PanelProp *panel, const PanelProp *target_panel,
-    const char *target, const char *name, int count, int moving, operationContext *context)
+// Read the actual archive behind a virtual panel path.
+static int load_panel_archive(Archive *archive, const PanelProp *panel)
 {
-    Archive source={0}, destination={0};
-    Archive *from=panel->archive_root ? &source : NULL;
-    Archive *to=target_panel ? &destination : NULL;
-    char source_path[CMD_MAX], destination_path[CMD_MAX], member[CMD_MAX], destination_member[CMD_MAX];
-    char stage[CMD_MAX];
-    int staged=0, result=-1;
-    struct stat source_info;
-    mode_t mode;
-
-    if (from)
-    {
-        if (archive_load(from, SPRINTF("%.*s", (int)panel->archive_root, panel->path)) < 0 ||
-            archive_relative(member, panel, name) < 0) goto done;
-        mode=archive_item_mode(from, member);
-        if (!mode) { errno=ENOENT; goto done; }
-        if (!S_ISDIR(mode) && !S_ISREG(mode)) { errno=ENOTSUP; goto done; }
-        if (moving && !archive_writable(from)) { errno=ENOTSUP; goto done; }
-    }
-    else
-    {
-        if (archive_join(source_path, panel->path, name) < 0 || lstat(source_path, &source_info) < 0) goto done;
-        mode=source_info.st_mode;
-    }
-
-    if (to)
-    {
-        const char *root=SPRINTF("%.*s", (int)target_panel->archive_root, target_panel->path);
-        if (from && !strcmp(from->path, root)) to=from;
-        else if (archive_load(to, root) < 0) goto done;
-        else if (from && !strcmp(from->path, to->path)) to=from;
-        if (!archive_writable(to)) { errno=ENOTSUP; goto done; }
-        char directory[CMD_MAX];
-        if (archive_relative(directory, target_panel, target) < 0) goto done;
-        if (S_ISDIR(archive_item_mode(to, directory)))
-        {
-            if (archive_join(destination_member, directory, name) < 0) goto done;
-        }
-        else
-        {
-            if (count > 1) { errno=ENOTDIR; goto done; }
-            strcpy(destination_member, directory);
-        }
-        if (archive_parents(to, destination_member) < 0) goto done;
-        if (from == to && (archive_contains(member, destination_member) || archive_contains(destination_member, member)))
-        { errno=EINVAL; goto done; }
-        if (!from && archive_on_path(to, source_path)) { errno=EINVAL; goto done; }
-
-        mode_t existing=archive_item_mode(to, destination_member);
-        if (existing)
-        {
-            if (!S_ISREG(existing) || !S_ISREG(mode)) { errno=ENOTSUP; goto done; }
-            result=confirm_file_overwrite(SPRINTF("%s/%s", to->path, destination_member), context);
-            if (result != OPERATION_OK) goto done;
-            result=-1;
-        }
-    }
-
-    if (archive_stage(stage) < 0) goto done;
-    staged=1;
-    if (to)
-    {
-        if (archive_join(destination_path, stage, destination_member) < 0) goto done;
-        char *slash=strrchr(destination_path, '/');
-        *slash=0;
-        int error=mkdir_recursive(destination_path, 0755);
-        *slash='/';
-        if (error) { errno=error; goto done; }
-        result=from ? archive_materialize(from, member, destination_path, mode) :
-            run_path_operation(archive_copy_for_pack, source_path, destination_path, 0);
-        if (result != OPERATION_OK) goto done;
-        result=archive_change(to, stage, destination_member, moving && from == to ? member : NULL);
-    }
-    else
-    {
-        if (panel_transfer_path(stage, name, target, count, source_path, destination_path) < 0) goto done;
-        if (archive_on_path(from, destination_path)) { errno=EINVAL; goto done; }
-        if (archive_materialize(from, member, source_path, mode) < 0) goto done;
-        result=run_path_operation(copy_operation, source_path, destination_path, moving);
-    }
-
-    if (moving && result == OPERATION_OK && (!from || from != to))
-    {
-        if (from) result=archive_change(from, NULL, NULL, member);
-        else
-        {
-            struct stat current;
-            result=lstat(source_path, &current);
-            if (!result)
-            {
-                int same_inode=source_info.st_dev == current.st_dev && source_info.st_ino == current.st_ino;
-                int same_change=source_info.st_ctim.tv_sec == current.st_ctim.tv_sec &&
-                    source_info.st_ctim.tv_nsec == current.st_ctim.tv_nsec;
-                if (!same_inode || !same_change) { errno=ESTALE; result=-1; }
-                else result=run_path_operation(delete_operation, source_path, "", 0);
-            }
-        }
-        if (result < 0)
-        {
-            show_errormsg(SPRINTF("Copied '%s'. Cannot remove source:\n%s", name, strerror(errno)));
-            result=OPERATION_SKIP;
-        }
-    }
-
-done:
-    {
-        int error=errno;
-        if (staged) archive_discard(stage);
-        archive_free(&source);
-        archive_free(&destination);
-        errno=error;
-        return result;
-    }
+    return archive_load(archive, SPRINTF("%.*s", (int)panel->archive_root, panel->path));
 }
 
-// Handle transfers with an archive endpoint and keep failed items marked.
+// Index the recorded paths without depending on the filesystem's traversal order.
+static int compare_archive_sources(const void *a, const void *b)
+{
+    return strcmp(((const ArchiveSource *)a)->path, ((const ArchiveSource *)b)->path);
+}
+
+// Once deletion descends into a directory its own ctime changes as children are removed.
+static int archive_source_matches(const ArchiveSource *member, const struct stat *current)
+{
+    const struct stat *saved=&member->info;
+    int same_inode=saved->st_dev == current->st_dev && saved->st_ino == current->st_ino;
+    int same_change=saved->st_ctim.tv_sec == current->st_ctim.tv_sec && saved->st_ctim.tv_nsec == current->st_ctim.tv_nsec;
+    return same_inode && (same_change || (member->entered && S_ISDIR(current->st_mode)));
+}
+
+// Recheck each path at deletion time; entries added after staging must stay on disk.
+static int can_delete_archive_source(const char *path, const struct stat *current, void *data)
+{
+    ArchiveTransfer *item=data;
+    ArchiveSource key={.path=(char *)path};
+    ArchiveSource *member=bsearch(&key, item->members, item->member_count, sizeof(*member), compare_archive_sources);
+    if (!member || !archive_source_matches(member, current)) return 0;
+    if (S_ISDIR(current->st_mode)) member->entered=1;
+    return 1;
+}
+
+// Validate the whole selected tree before deleting any part of it.
+static int remove_copied_file(ArchiveTransfer *item)
+{
+    for (size_t i=0; i<item->member_count; i++)
+    {
+        ArchiveSource *member=&item->members[i];
+        struct stat current;
+        if (lstat(member->path, &current) != 0) return -1;
+        if (!archive_source_matches(member, &current)) { errno=ESTALE; return -1; }
+    }
+    qsort(item->members, item->member_count, sizeof(*item->members), compare_archive_sources);
+    operationContext context={.confirm_all_yes=1,.data=item,.can_delete=can_delete_archive_source};
+    return run_path_operation(delete_operation, item->source, "", &context);
+}
+
+// Resolve a member or filesystem path before staging any changes.
+static int plan_transfer(const PanelProp *panel, ArchiveTransfer *item, const Archive *from, const Archive *to,
+    const char *target, int target_dir, int count, operationContext *context)
+{
+    const char *name=item->file->name;
+    char source[CMD_MAX], destination[CMD_MAX], unused[CMD_MAX];
+    mode_t mode;
+    if (from)
+    {
+        if (archive_relative(source, panel, name) != 0) return -1;
+        mode=archive_item_mode(from, source);
+        if (!mode) { errno=ENOENT; return -1; }
+    }
+    else
+    {
+        struct stat info;
+        if (archive_join(source, panel->path, name) != 0 || lstat(source, &info) != 0) return -1;
+        mode=info.st_mode;
+    }
+    if (!S_ISREG(mode) && !S_ISDIR(mode)) { errno=ENOTSUP; return -1; }
+
+    if (!to)
+    {
+        if (panel_transfer_path("", name, target, count, unused, destination) != 0) return -1;
+        if (archive_on_path(from, destination)) { errno=EINVAL; return -1; }
+    }
+    else
+    {
+        if (target_dir)
+        {
+            if (archive_join(destination, target, name) != 0) return -1;
+        }
+        else strcpy(destination, target);
+        if (archive_parents(to, destination) != 0) return -1;
+        if (from == to && (archive_contains(source, destination) || archive_contains(destination, source)))
+        { errno=EINVAL; return -1; }
+        if (!from && archive_on_path(to, source)) { errno=EINVAL; return -1; }
+        mode_t existing=archive_item_mode(to, destination);
+        if (existing)
+        {
+            if (!S_ISREG(existing) || !S_ISREG(mode)) { errno=ENOTSUP; return -1; }
+            int choice=confirm_file_overwrite(SPRINTF("%s/%s", to->path, destination), context);
+            if (choice != OPERATION_OK) return choice;
+        }
+    }
+    item->source=strdup(source);
+    item->target=strdup(destination);
+    return item->source && item->target ? OPERATION_OK : -1;
+}
+
+// Route the prepared item to disk or move it into the private archive staging tree.
+static int stage_transfer(ArchiveTransfer *item, const Archive *from, const char *source_stage,
+    const char *target_stage, int moving)
+{
+    char source[CMD_MAX], target[CMD_MAX];
+    if (archive_join(source, source_stage, item->source) != 0 ||
+        archive_join(target, target_stage, item->target) != 0) return -1;
+    if (!*target_stage)
+    {
+        operationContext context={.moving=moving,.protected_path=from->path,.protected_file=&from->info};
+        return run_path_operation(copy_operation, source, target, &context);
+    }
+    if (!from)
+    {
+        int inside=target_inside_source(source, target);
+        if (inside < 0) return -1;
+        if (inside)
+        {
+            show_errormsg(SPRINTF("Cannot stage a source inside itself:\n%s", source));
+            return OPERATION_SKIP;
+        }
+    }
+
+    char *slash=strrchr(target, '/');
+    *slash=0;
+    int error=mkdir_recursive(target, 0755);
+    *slash='/';
+    if (error) { errno=error; return -1; }
+    if (from) return rename(source, target);
+    operationContext context={.data=moving ? item : NULL};
+    return run_path_operation(archive_copy_for_pack, source, target, &context);
+}
+
+// Load each archive once and commit one set of additions or removals per archive.
 int archive_transfer(PanelProp *source, PanelProp *other, const char *target, int moving)
 {
     PanelProp *destination=NULL;
@@ -271,21 +322,108 @@ int archive_transfer(PanelProp *source, PanelProp *other, const char *target, in
     if (!source->archive_root && !destination) return 0;
     if (!*target) { show_errormsg("Enter a destination path"); return 1; }
 
-    int selected=source->num_selected_files;
+    Archive source_archive={0}, target_archive={0};
+    Archive *from=source->archive_root ? &source_archive : NULL;
+    Archive *to=destination ? &target_archive : NULL;
+    char source_stage[CMD_MAX]="", target_stage[CMD_MAX]="", member_dir[CMD_MAX];
+    int selected=source->num_selected_files, count=selected ? selected : 1;
+    ArchiveTransfer *items=calloc(count, sizeof(*items));
+    const char **adds=calloc(count+1, sizeof(*adds)), **removes=calloc(count+1, sizeof(*removes));
+    int planned=0, copied=0, error=0, target_dir=0;
     operationContext context={0};
+
+    if (!items || !adds || !removes) { error=ENOMEM; goto done; }
+    if (from && load_panel_archive(from, source) != 0) { error=errno; goto done; }
+    if (to)
+    {
+        const char *root=SPRINTF("%.*s", (int)destination->archive_root, destination->path);
+        if (from && !strcmp(from->path, root)) to=from;
+        else if (load_panel_archive(to, destination) != 0) { error=errno; goto done; }
+        else if (from && !strcmp(from->path, to->path)) to=from;
+        if (archive_relative(member_dir, destination, target) != 0) { error=errno; goto done; }
+        target=member_dir;
+        target_dir=S_ISDIR(archive_item_mode(to, target));
+        if (count > 1 && !target_dir) { error=ENOTDIR; goto done; }
+    }
+    if ((to && !archive_writable(to)) || (from && moving && !archive_writable(from)))
+    { error=ENOTSUP; goto done; }
+
     for (FileNode *file=source->files; file; file=file->next)
     {
         if (!strcmp(file->name, "..") || !(selected ? file->is_selected : !strcmp(file->name, source->file_under_cursor))) continue;
-        int result=archive_transfer_item(source, destination, target, file->name, selected, moving, &context);
-        if (result < 0)
-        {
-            int error=errno;
-            show_errormsg(SPRINTF("Cannot %s '%s':\n%s", moving ? "move" : "copy", file->name, strerror(error)));
-            if (error == ENOTSUP) break;
-        }
-        if (result == OPERATION_ABORT) break;
-        if (!result && selected) select_file(source, file, 0);
+        ArchiveTransfer *item=&items[planned];
+        item->file=file;
+        int result=plan_transfer(source, item, from, to, target, target_dir, count, &context);
+        if (result == OPERATION_ABORT) goto done;
+        if (result == OPERATION_OK) { removes[planned++]=item->source; continue; }
+        if (result < 0) show_errormsg(SPRINTF("Cannot %s '%s':\n%s", moving ? "move" : "copy", file->name, strerror(errno)));
+        free(item->source);
+        free(item->target);
+        *item=(ArchiveTransfer){0};
     }
+    if (!planned) goto done;
+
+    if (from)
+    {
+        if (archive_stage(source_stage) != 0) { source_stage[0]=0; error=errno; goto done; }
+        if (archive_materialize(from, source_stage, removes) != 0) { error=errno; goto done; }
+    }
+    if (to && archive_stage(target_stage) != 0) { target_stage[0]=0; error=errno; goto done; }
+
+    for (int i=0; i<planned; i++)
+    {
+        ArchiveTransfer *item=&items[i];
+        int result=stage_transfer(item, from, source_stage, target_stage, moving);
+        if (result < 0) show_errormsg(SPRINTF("Cannot copy '%s':\n%s", item->file->name, strerror(errno)));
+        if (result == OPERATION_ABORT && to) goto done;
+        if (result == OPERATION_ABORT) break;
+        if (result != OPERATION_OK) continue;
+        item->copied=1;
+        adds[copied]=item->target;
+        removes[copied++]=item->source;
+    }
+    if (!copied) goto done;
+    removes[copied]=NULL;
+
+    if (to && archive_change(to, target_stage, adds, moving && to == from ? removes : NULL) != 0)
+    { error=errno; goto done; }
+    if (moving && from && from != to && archive_change(from, NULL, NULL, removes) != 0)
+    {
+        show_errormsg(SPRINTF("Copied files. Cannot remove archive sources:\n%s", strerror(errno)));
+        goto done;
+    }
+    for (int i=0; i<planned; i++)
+    {
+        ArchiveTransfer *item=&items[i];
+        if (!item->copied) continue;
+        if (moving && !from)
+        {
+            int result=remove_copied_file(item);
+            if (result < 0)
+                show_errormsg(SPRINTF("Copied '%s'. Cannot remove source:\n%s", item->source, strerror(errno)));
+            if (result == OPERATION_ABORT) break;
+            if (result != OPERATION_OK) continue;
+        }
+        if (selected) select_file(source, item->file, 0);
+    }
+
+done:
+    if (error) show_errormsg(SPRINTF("Cannot %s archive items:\n%s", moving ? "move" : "copy", strerror(error)));
+    if (*target_stage) archive_discard(target_stage);
+    if (*source_stage) archive_discard(source_stage);
+    for (int i=0; i<planned; i++)
+    {
+        ArchiveTransfer *item=&items[i];
+        for (size_t j=0; j<item->member_count; j++) free(item->members[j].path);
+        free(item->members);
+        free(item->source);
+        free(item->target);
+    }
+    free(items);
+    free(adds);
+    free(removes);
+    archive_free(&source_archive);
+    archive_free(&target_archive);
     return 1;
 }
 
@@ -305,7 +443,7 @@ int archive_mkdir(PanelProp *panel, const char *target)
     else
     {
         error=archive_join(path, stage, member) < 0 ? errno : mkdir_recursive(path, 0755);
-        if (!error && archive_change(&archive, stage, member, NULL) < 0) error=errno;
+        if (!error && archive_change(&archive, stage, (const char *[]){member,NULL}, NULL) < 0) error=errno;
         archive_discard(stage);
     }
     archive_free(&archive);
@@ -315,23 +453,23 @@ int archive_mkdir(PanelProp *panel, const char *target)
 // Delete marked archive entries, including descendants of selected directories.
 void archive_delete(PanelProp *panel)
 {
-    int selected=panel->num_selected_files;
-    for (FileNode *file=panel->files; file; file=file->next)
+    int selected=panel->num_selected_files, count=0, error=0;
+    Archive archive={0};
+    const char **members=calloc((selected ? selected : 1)+1, sizeof(*members));
+    if (!members) error=ENOMEM;
+    if (!error && load_panel_archive(&archive, panel) != 0) error=errno;
+    for (FileNode *file=panel->files; !error && file; file=file->next)
     {
         if (!strcmp(file->name, "..") || !(selected ? file->is_selected : !strcmp(file->name, panel->file_under_cursor))) continue;
-        Archive archive={0};
         char member[CMD_MAX];
-        int result=archive_load(&archive, SPRINTF("%.*s", (int)panel->archive_root, panel->path));
-        if (!result && !archive_writable(&archive)) { errno=ENOTSUP; result=-1; }
-        if (!result) result=archive_relative(member, panel, file->name);
-        if (!result) result=archive_change(&archive, NULL, NULL, member);
-        int error=errno;
-        archive_free(&archive);
-        if (result < 0)
-        {
-            show_errormsg(SPRINTF("Cannot delete '%s':\n%s", file->name, strerror(error)));
-            if (error == ENOTSUP) break;
-        }
-        else if (selected) select_file(panel, file, 0);
+        if (archive_relative(member, panel, file->name) != 0 || !(members[count]=strdup(member))) error=errno;
+        else count++;
     }
+    if (!error && count && archive_change(&archive, NULL, NULL, members) != 0) error=errno;
+    for (int i=0; i<count; i++) free((char *)members[i]);
+    free(members);
+    archive_free(&archive);
+    if (error) show_errormsg(SPRINTF("Cannot delete archive items:\n%s", strerror(error)));
+    else if (selected && count)
+        for (FileNode *file=panel->files; file; file=file->next) select_file(panel, file, 0);
 }

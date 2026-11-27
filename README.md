@@ -151,7 +151,7 @@ to open independent initial paths; a single path initializes the left panel.
 | Format | External tools | Access |
 | --- | --- | --- |
 | `.tar` | GNU `tar` | Read and write |
-| `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.bz2`, `.tar.zst` | GNU `tar` and the corresponding decompressor | Read |
+| `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.bz2`, `.tar.zst` and other recognized compressed TAR variants | GNU `tar` and the corresponding compressor | Read and write |
 | `.gz`, `.xz` | `gzip`, `xz` | Read as a single file |
 | `.zip` | Info-ZIP `unzip` and `zip`, or 7-Zip if `unzip` is missing | Read and write when a writer is available |
 | `.7z` | `7zz`, `7z`, or `7za` | Read and write |
@@ -159,9 +159,11 @@ to open independent initial paths; a single path initializes the left panel.
 
 Archive transfers work with regular files and directories. A directory can be
 copied into a new location in an archive. Merging with an existing archive
-directory is unsupported. Temporary files use `TMPDIR` or `/tmp`. Updates are
-prepared in a temporary copy beside the archive and committed by renaming it
-over the original after the external command succeeds.
+directory is unsupported. A selection is written in one batch. TAR, ZIP, and
+7z also extract selected regular files in one batch. Saving shows a
+status message while the packers run. For compressed TAR, the inner TAR is
+staged in `TMPDIR` or `/tmp` and recompressed once per batch. Updates replace
+the original by renaming a temporary file beside it after the command succeeds.
 
 
 Usage:

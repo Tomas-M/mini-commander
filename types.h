@@ -102,6 +102,10 @@ typedef struct operationContext {
     char confirm_yes_prefix[CMD_MAX];
     int abort;
     int moving;
+    const char *protected_path;
+    const struct stat *protected_file;
+    void *data;
+    int (*can_delete)(const char *, const struct stat *, void *);
 } operationContext;
 
 enum operationResult {

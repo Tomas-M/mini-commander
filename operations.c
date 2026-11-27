@@ -14,17 +14,16 @@ void run_file_operation(OperationFunc operation, char *target)
 }
 
 // Reuse file operations for staged archive transfers without changing either panel.
-int run_path_operation(OperationFunc operation, const char *source, const char *target, int moving)
+int run_path_operation(OperationFunc operation, const char *source, const char *target, operationContext *context)
 {
-    operationContext context={.confirm_all_yes=operation == delete_operation, .moving=moving};
     WINDOW *saved_screen=dupwin(newscr);
     create_progress_dialog(1);
-    int result=recursive_operation(source, "", &context, countstats_operation);
+    int result=recursive_operation(source, "", context, countstats_operation);
     if (result == OPERATION_OK)
     {
-        context.current_items=context.keep_item_selected=0;
-        result=recursive_operation(source, target, &context, operation);
-        if (result == OPERATION_OK && context.keep_item_selected) result=OPERATION_SKIP;
+        context->current_items=context->keep_item_selected=0;
+        result=recursive_operation(source, target, context, operation);
+        if (result == OPERATION_OK && context->keep_item_selected) result=OPERATION_SKIP;
     }
     update_progress_dialog_delta(NULL, 0, 0, NULL);
     delwin(progress);
@@ -227,7 +226,7 @@ static int path_contains(const char *directory, const char *path)
 
 // A not-yet-created destination is checked through its nearest existing ancestor.
 // realpath also catches destinations reached through symlinks or "..".
-static int target_inside_source(const char *source, const char *target)
+int target_inside_source(const char *source, const char *target)
 {
     char *resolved_source=realpath(source, NULL);
     if (!resolved_source) return -1;
@@ -468,6 +467,12 @@ int delete_operation(const char *src, const char *tgt, operationContext *context
             continue;
         }
 
+        if (context->can_delete && !context->can_delete(src, &statbuf, context->data))
+        {
+            show_errormsg(SPRINTF("Cannot remove changed source:\n%s", src));
+            return OPERATION_SKIP;
+        }
+
         if (S_ISDIR(statbuf.st_mode)) {
             ret = rmdir(src);
             if (ret == 0) return OPERATION_OK;
@@ -527,6 +532,21 @@ int delete_operation(const char *src, const char *tgt, operationContext *context
 }
 
 
+// Compare the identity of an opened file regardless of the path used.
+static int same_inode(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+// A nested target alias can point to the source archive or its current replacement.
+static int protected_copy_target(const operationContext *context, const struct stat *target)
+{
+    if (!context->protected_file) return 0;
+    struct stat current;
+    return same_inode(target, context->protected_file) ||
+        (stat(context->protected_path, &current) == 0 && same_inode(target, &current));
+}
+
 int copy_operation(const char *src, const char *tgt, operationContext *context) {
     int ret = OPERATION_RETRY;
     errno = 0; // reset
@@ -560,7 +580,7 @@ int copy_operation(const char *src, const char *tgt, operationContext *context) 
             }
 
             // Reject identical entries before overwriting or descending into directories.
-            if (target_exists && statbufsrc.st_dev == statbuftgt.st_dev && statbufsrc.st_ino == statbuftgt.st_ino)
+            if (target_exists && same_inode(&statbufsrc, &statbuftgt))
             {
                 errno=EINVAL;
                 snprintf(errmsg, sizeof(errmsg), "Source and target are the same file:\n%s", src);
@@ -615,10 +635,15 @@ int copy_operation(const char *src, const char *tgt, operationContext *context) 
                 struct stat opened_src, opened_tgt;
                 if (fstat(src_fd, &opened_src) != 0 || fstat(tgt_fd, &opened_tgt) != 0)
                     snprintf(errmsg, sizeof(errmsg), "Cannot stat opened files:\n%s\n%s", src, tgt);
-                else if (opened_src.st_dev == opened_tgt.st_dev && opened_src.st_ino == opened_tgt.st_ino)
+                else if (same_inode(&opened_src, &opened_tgt))
                 {
                     errno=EINVAL;
                     snprintf(errmsg, sizeof(errmsg), "Source and target are the same file:\n%s", src);
+                }
+                else if (protected_copy_target(context, &opened_tgt))
+                {
+                    errno=EINVAL;
+                    snprintf(errmsg, sizeof(errmsg), "Cannot overwrite source archive:\n%s", context->protected_path);
                 }
                 else if (ftruncate(tgt_fd, 0) != 0)
                     snprintf(errmsg, sizeof(errmsg), "Cannot truncate target file:\n%s", tgt);

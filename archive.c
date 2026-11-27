@@ -194,24 +194,67 @@ typedef struct {
     mode_t mode;
 } ArchiveEdit;
 
+typedef struct {
+    WINDOW *saved, *window;
+    int cursor;
+} ArchiveWait;
+
+// Show a status message while the external tools save an archive.
+static ArchiveWait archive_wait_message(void)
+{
+    int height=getmaxy(stdscr), width=getmaxx(stdscr);
+    if (width > 38) width=38;
+    ArchiveWait wait={0};
+    if (height >= 5 && width >= 16 && (wait.saved=dupwin(newscr)))
+    {
+        wait.window=newwin(5, width, (height-5)/2, (getmaxx(stdscr)-width)/2);
+        if (wait.window)
+        {
+            wait.cursor=curs_set(0);
+            wbkgd(wait.window, COLOR_PAIR(COLOR_BLACK_ON_WHITE));
+            draw_dialog_frame(wait.window, 3);
+            draw_dialog_text(wait.window, 2, "Saving archive. Please wait...");
+            wrefresh(wait.window);
+        }
+    }
+    return wait;
+}
+
+// Restore the panel or editor without losing the packer's errno.
+static void archive_wait_done(ArchiveWait wait)
+{
+    int error=errno;
+    if (wait.window)
+    {
+        delwin(wait.window);
+        overwrite(wait.saved, newscr);
+        wrefresh(newscr);
+        if (wait.cursor != ERR) curs_set(wait.cursor);
+    }
+    if (wait.saved) delwin(wait.saved);
+    errno=error;
+}
+
+// Apply a panel operation with the status message visible throughout the write.
+int archive_change(Archive *archive, const char *directory, const char *const *add, const char *const *remove)
+{
+    ArchiveWait wait=archive_wait_message();
+    int result=archive_update(archive, directory, add, remove, NULL);
+    archive_wait_done(wait);
+    return result;
+}
+
 // Commit on each editor save, then reload to track the newly replaced archive.
 static int save_archive_member(void *data, const char *filename)
 {
     ArchiveEdit *edit=data;
     if (chmod(filename, edit->mode & 0777) != 0) return -1;
-    int result=archive_change(edit->archive, edit->directory, edit->member, NULL);
+    ArchiveWait wait=archive_wait_message();
+    int result=archive_update(edit->archive, edit->directory, (const char *[]){edit->member,NULL}, NULL, edit->path);
     int error=errno;
     chmod(filename, 0600);
-    if (!result)
-    {
-        Archive updated;
-        if (archive_load(&updated, edit->path) == 0)
-        {
-            archive_free(edit->archive);
-            *edit->archive=updated;
-        }
-    }
     errno=error;
+    archive_wait_done(wait);
     return result;
 }
 

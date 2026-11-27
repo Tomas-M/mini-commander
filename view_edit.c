@@ -428,7 +428,15 @@ static int text_matches(const char *text, int length, const char *pattern)
     return 1;
 }
 
-int view_edit_file(char *filename, int editor_mode) {
+// A virtual file is saved only when its external writeback also succeeds.
+static int save_editor_file(const char *filename, file_lines *lines, const EditorTarget *target)
+{
+    if (write_file_lines(filename, lines) != 0) return -1;
+    return target && target->commit ? target->commit(target->data, filename) : 0;
+}
+
+int view_edit_file(const char *filename, int editor_mode, const EditorTarget *target) {
+    const char *label=target ? target->label : filename;
     int max_y, max_x;
     int screen_start_line = 0;
     int screen_start_col = 0;
@@ -455,7 +463,7 @@ int view_edit_file(char *filename, int editor_mode) {
         if (errno == EFBIG)
             show_errormsg(editor_mode ? "File is too large to open safely.\nEditor limit: 4 GiB." :
                 "File is too large to open safely.");
-        else show_errormsg(SPRINTF("Cannot open file:\n%s\n%s", filename, strerror(errno)));
+        else show_errormsg(SPRINTF("Cannot open file:\n%s\n%s", label, strerror(errno)));
         return -1;
     }
 
@@ -484,7 +492,7 @@ int view_edit_file(char *filename, int editor_mode) {
     wattron(content_win, COLOR_PAIR(COLOR_WHITE_ON_BLUE));
 
     // Extract file extension
-    char *file_type = strrchr(filename, '.');  // find last '.' in filename
+    const char *file_type = strrchr(filename, '.');  // find last '.' in filename
 
     if (editor_mode)
     {
@@ -557,13 +565,13 @@ int view_edit_file(char *filename, int editor_mode) {
             }
             else snprintf(charcode, sizeof(charcode), "%s", current_line->next ? "#10" : "<EOF>");
             mvwprintw(toprow_win, 0, 0, "%s   [%c%s--] %3d L:[%3d+%3d %3d/%3lld] *(%4lld/%lldb)   %s",
-                filename, mark_start >= 0 ? 'B' : '-', is_modified ? "M" : "-", column, screen_start_line+1, cursor_row-screen_start_line,
+                label, mark_start >= 0 ? 'B' : '-', is_modified ? "M" : "-", column, screen_start_line+1, cursor_row-screen_start_line,
                 cursor_row+1, (long long)num_lines, (long long)(seek+cursor_byte), (long long)num_bytes, charcode);
         }
         else
         {
             int last=screen_start_line+shown_rows;
-            mvwprintw(toprow_win, 0, 0, "%s", filename);
+            mvwprintw(toprow_win, 0, 0, "%s", label);
             int width=snprintf(NULL, 0, "        %d/%lld   %lld%%", last, (long long)num_lines, (long long)(100*last/num_lines));
             mvwprintw(toprow_win, 0, max_x-width, "        %d/%lld   %lld%%", last, (long long)num_lines, (long long)(100*last/num_lines));
         }
@@ -682,20 +690,20 @@ int view_edit_file(char *filename, int editor_mode) {
             case 27:
                 if (is_modified)
                 {
-                    int button=show_dialog(SPRINTF("File %s was modified.\nSave before close?", filename), (char *[]) {"Yes", "No", "Cancel", NULL}, 2, NULL, 0, 0, 0);
+                    int button=show_dialog(SPRINTF("File %s was modified.\nSave before close?", label), (char *[]) {"Yes", "No", "Cancel", NULL}, 2, NULL, 0, 0, 0);
                     if (button != 1 && button != 2) break;
-                    if (button == 1 && write_file_lines(filename, lines) != 0)
+                    if (button == 1 && save_editor_file(filename, lines, target) != 0)
                     {
-                        show_errormsg(SPRINTF("Cannot save file:\n%s\n%s", filename, strerror(errno)));
+                        show_errormsg(SPRINTF("Cannot save file:\n%s\n%s", label, strerror(errno)));
                         break;
                     }
                 }
                 goto close_editor;
             case KEY_F(2):
-                if (editor_mode && show_dialog(SPRINTF("Confirm save file:\n%s", filename), (char *[]) {"Save", "Cancel", NULL}, 0, NULL, 0, 0, 0) == 1)
+                if (editor_mode && show_dialog(SPRINTF("Confirm save file:\n%s", label), (char *[]) {"Save", "Cancel", NULL}, 0, NULL, 0, 0, 0) == 1)
                 {
-                    if (write_file_lines(filename, lines) != 0)
-                        show_errormsg(SPRINTF("Cannot save file:\n%s\n%s", filename, strerror(errno)));
+                    if (save_editor_file(filename, lines, target) != 0)
+                        show_errormsg(SPRINTF("Cannot save file:\n%s\n%s", label, strerror(errno)));
                     else { saved_revision=revision; is_modified=0; }
                 }
                 break;

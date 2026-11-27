@@ -1,6 +1,7 @@
 #include "includes.h"
 #include "types.h"
 #include "globals.h"
+#include "archive.h"
 
 PanelProp left_panel = {0};
 PanelProp right_panel = {0};
@@ -121,7 +122,7 @@ int main(int argc, char *argv[]) {
 
         memset(active_panel->file_under_cursor, 0, CMD_MAX);
         if (current) snprintf(active_panel->file_under_cursor, CMD_MAX, "%s", current->name);
-        chdir(active_panel->path);
+        if (!active_panel->archive_root) chdir(active_panel->path);
 
         if (ch == 24) { // Ctrl+X starts a two-key command, as in Midnight Commander.
             ctrl_x_pending=1;
@@ -131,6 +132,8 @@ int main(int argc, char *argv[]) {
         if (ctrl_x_pending && ch != ERR && ch != KEY_MOUSE && ch != KEY_RESIZE) {
             ctrl_x_pending=0;
             int key=input_text[0] && !input_text[1] ? tolower((unsigned char)input_text[0]) : -1;
+            if (active_panel->archive_root && (key == 'c' || key == 's' || ch == 19))
+            { show_errormsg("Operation not supported inside archives"); continue; }
             if (key == 'c') change_file_permissions(current);
             else if (key == 's') create_symbolic_link(current);
             else if (ch == 19) edit_symbolic_link(current); // Ctrl+X, Ctrl+S
@@ -163,6 +166,7 @@ int main(int argc, char *argv[]) {
         }
 
         if (ch == 0 && !input_text[0] && current) { // Ctrl+Space, not printable Unicode input.
+            if (active_panel->archive_root) continue;
             // TODO: fix when files are selected
             // TODO: fix when cursor is at ..
             operationContext stats = {0};
@@ -193,9 +197,11 @@ int main(int argc, char *argv[]) {
         if ((ch == KEY_F(3) || ch == KEY_F(4)) && current) {
             if (current->is_dir) dive_into_directory(current);
             else {
-                view_edit_file(SPRINTF("%s/%s", active_panel->path, active_panel->file_under_cursor), ch == KEY_F(4));
+                int editing=ch == KEY_F(4);
+                if (active_panel->archive_root) archive_view(active_panel, current, editing);
+                else view_edit_file(SPRINTF("%s/%s", active_panel->path, current->name), editing, NULL);
                 redraw_ui();
-                if (ch == KEY_F(4)) update_files_in_both_panels();
+                if (editing) update_files_in_both_panels();
             }
         }
 
@@ -209,11 +215,12 @@ int main(int argc, char *argv[]) {
             int edit_name=ch == KEY_SHIFT_F5 || ch == KEY_SHIFT_F6;
             int count=active_panel->num_selected_files > 0 ? active_panel->num_selected_files : 1;
             char title[CMD_MAX], prompt[CMD_MAX];
-            const char *target=active_panel == &left_panel ? right_panel.path : left_panel.path;
-            snprintf(prompt, sizeof(prompt), "%s", edit_name ? active_panel->file_under_cursor : target);
+            PanelProp *other=active_panel == &left_panel ? &right_panel : &left_panel;
+            snprintf(prompt, sizeof(prompt), "%s", edit_name ? active_panel->file_under_cursor : other->path);
             snprintf(title, sizeof(title), "%s %d file%s/director%s to:", copying ? "Copy" : "Move", count, count > 1 ? "s" : "", count > 1 ? "ies" : "y");
             if (show_dialog(title, (char *[]) {"OK", "Cancel", NULL}, 0, prompt, 0, 0, edit_name) == 1)
-                run_file_operation(copying ? copy_operation : move_operation, prompt);
+                if (!archive_transfer(active_panel, other, prompt, moving))
+                    run_file_operation(copying ? copy_operation : move_operation, prompt);
             update_files_in_both_panels();
         }
 
@@ -226,7 +233,7 @@ int main(int argc, char *argv[]) {
             sprintf(title, "Enter directory name to create:");
             int btn = show_dialog(title, (char *[]) {"OK", "Cancel", NULL}, 0, prompt, 0, 0, ch == KEY_SHIFT_F7);
             if (btn == 1 && strlen(prompt) > 0) {
-                int err = mkdir_recursive(prompt, S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
+                int err=active_panel->archive_root ? archive_mkdir(active_panel, prompt) : mkdir_recursive(prompt, 0755);
                 if (!err) {
                     // Check if prompt is relative (doesn't start with '/')
                     if (prompt[0] != '/') {
@@ -262,7 +269,11 @@ int main(int argc, char *argv[]) {
             sprintf(title, "Delete %d file%s/director%s?", active_panel->num_selected_files > 0 ? active_panel->num_selected_files : 1, active_panel->num_selected_files > 1 ? "s" : "", active_panel->num_selected_files > 1 ? "ies" : "y");
             int btn = show_dialog(title, (char *[]) {"Yes", "No", NULL}, 0, NULL, 1, 0, 0);
 
-            if (btn == 1) run_file_operation(delete_operation, "");
+            if (btn == 1)
+            {
+                if (active_panel->archive_root) archive_delete(active_panel);
+                else run_file_operation(delete_operation, "");
+            }
             update_files_in_both_panels();
             redraw_ui();
         }
@@ -309,7 +320,7 @@ int main(int argc, char *argv[]) {
                 if (current) {
                    if (current->is_dir) {
                        dive_into_directory(current);
-                   } else if (current->is_executable && cmd_len == 0) {
+                   } else if (!archive_open(active_panel, current) && current->is_executable) {
                        int length=snprintf(cmd, sizeof(cmd), "%s/%s", active_panel->path, current->name);
                        if (length < 0 || length >= sizeof(cmd))
                        {
@@ -329,6 +340,13 @@ int main(int argc, char *argv[]) {
                 if (!run_selected_file) command_history_add(cmd);
                 if (!run_selected_file && command_cd(cmd))
                 {
+                    cmd[0]=0;
+                    cmd_len=cursor_pos=cmd_offset=0;
+                    continue;
+                }
+                if (active_panel->archive_root)
+                {
+                    show_errormsg("Shell commands are unavailable inside archives");
                     cmd[0]=0;
                     cmd_len=cursor_pos=cmd_offset=0;
                     continue;

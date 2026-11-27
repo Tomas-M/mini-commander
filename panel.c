@@ -1,6 +1,7 @@
 #include "includes.h"
 #include "types.h"
 #include "globals.h"
+#include "archive.h"
 
 // Keep Insert and mouse marking consistent, including the panel's selection totals.
 void select_file(PanelProp *panel, FileNode *file, int selected)
@@ -224,7 +225,7 @@ void update_panel(WINDOW *win, PanelProp *panel) {
         // use some colors for regular files based by extension
         if (!current->is_dir)
         {
-           if (file_has_extension(current->name, (const char*[]){".gz",".tar",".xz",NULL})) {
+           if (archive_format(current->name)) {
               wattron(win, COLOR_PAIR(COLOR_MAGENTA_ON_BLUE));
               wattron(win, A_BOLD);
            }
@@ -282,7 +283,7 @@ void update_panel(WINDOW *win, PanelProp *panel) {
         if (is_active_item) {
             if (updir) {
                 snprintf(info, sizeof(info), "UP--DIR");
-            } else if (current->is_link) {
+            } else if (current->is_link && current->link_target) {
                 snprintf(info, sizeof(info), "-> %s", current->link_target);
             } else {
                 snprintf(info, sizeof(info), "%c%s", prefix, current->name);

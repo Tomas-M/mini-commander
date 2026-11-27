@@ -130,7 +130,7 @@ mkdir ncurses-objects
     cd "$project_dir"
     "$CC" $CFLAGS -std=gnu99 -fwhole-program -D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE \
         -D_FILE_OFFSET_BITS=64 -I"$prefix/include" \
-        mc.c cmd.c operations.c dialog.c filelist.c init.c panel.c ui.c view_edit.c progress.c \
+        mc.c cmd.c operations.c dialog.c filelist.c init.c panel.c ui.c view_edit.c progress.c archive.c archive_tool.c archive_ops.c \
         "$build_dir"/ncurses-objects/*.o $LDFLAGS \
         "-Wl,-Map=$build_dir/mc.map,--cref" -o "$build_dir/mc"
 ) >>build.log 2>&1

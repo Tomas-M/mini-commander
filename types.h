@@ -47,6 +47,7 @@ typedef struct PanelProp {
     int scroll_index;
     SortOrders sort_order;
     char path[CMD_MAX];
+    size_t archive_root; // Length of the archive filename in a virtual panel path.
     char file_under_cursor[CMD_MAX];
     int num_selected_files;
     off_t bytes_selected_files;

@@ -54,6 +54,11 @@ slax.org
 - **Two independent panels:** switch with `Tab`. Each panel has its own sorting
   options (`F2`): name, size, or modification time, in either direction, with
   directories first or mixed with files.
+- **Browse archives:** press `Enter` on an archive to open it in the panel.
+  Use `..` to go back, `F3` to view a file, and `F5` to copy files or directories
+  out. Writable archives also support editing (`F4`), copying in (`F5` from the
+  other panel), moving (`F6`), creating directories (`F7`), and deleting (`F8`).
+  Available operations depend on the format and the programs on `PATH`.
 - **Batch file operations:** mark items with `Insert`, then copy (`F5`),
   move/rename (`F6`), or delete (`F8`). Copying and
   deleting directories includes their contents.
@@ -127,7 +132,7 @@ slax.org
 | `Ctrl+X`, then `Ctrl+S` | Edit the target of the symlink under the cursor. |
 | `Alt+G` | Go to a directory entered in a dialog; supports relative paths and `~`. |
 | `Shift+F5` / `Shift+F6` / `Shift+F7` | Copy, move/rename, or create a directory with the name under the cursor prefilled, without its path. Typing appends to the name; relative targets use the active directory. |
-| `Enter` | Execute a typed shell command in the active directory; with an empty command line, open a directory or run an executable. |
+| `Enter` | Execute a typed shell command in a filesystem directory. With an empty command line, open a directory or archive, or run an executable. |
 | `Ctrl+O` | Temporarily reveal terminal output; press any key to return to the panels. |
 | `Ctrl+R` or `F9` | Refresh both panels. |
 | `Ctrl+L` | Redraw the screen. |
@@ -139,6 +144,23 @@ The command line handles a simple `cd` itself: `cd`, `cd ~`, `cd ..`, and quoted
 or escaped paths change the active panel. Compound shell commands such as
 `cd /tmp && ls` execute in a child shell. Start with `./mc /source /destination`
 to open independent initial paths; a single path initializes the left panel.
+
+### Archive tools
+
+| Format | External tools | Access |
+| --- | --- | --- |
+| `.tar` | GNU `tar` | Read and write |
+| `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.bz2`, `.tar.zst` | GNU `tar` and the corresponding decompressor | Read |
+| `.gz`, `.xz` | `gzip`, `xz` | Read as a single file |
+| `.zip` | Info-ZIP `unzip` and `zip`, or 7-Zip if `unzip` is missing | Read and write when a writer is available |
+| `.7z` | `7zz`, `7z`, or `7za` | Read and write |
+| `.rar`, `.cab`, `.cpio`, `.iso` and other recognized 7-Zip formats | 7-Zip | Read |
+
+Archive transfers work with regular files and directories. A directory can be
+copied into a new location in an archive. Merging with an existing archive
+directory is unsupported. Temporary files use `TMPDIR` or `/tmp`. Updates are
+prepared in a temporary copy beside the archive and committed by renaming it
+over the original after the external command succeeds.
 
 
 Usage:

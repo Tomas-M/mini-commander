@@ -1,6 +1,7 @@
 #include "includes.h"
 #include "types.h"
 #include "globals.h"
+#include "archive.h"
 
 int compare_nodes(FileNode *a, FileNode *b, SortOrders sort_order) {
     int result = 0;
@@ -55,6 +56,7 @@ void sort_file_nodes(FileNode **head_ref, SortOrders sort_order) {
 
 
 int update_panel_files(PanelProp *panel) {
+    if (panel->archive_root) return archive_list(panel);
     DIR *dir;
     struct dirent *entry;
     struct stat file_stat;
@@ -148,26 +150,35 @@ void free_file_nodes(FileNode *head) {
     }
 }
 
+// Replace the current directory only after the new listing succeeds.
+int set_panel_directory(PanelProp *panel, const char *path, size_t archive_root)
+{
+    if (strlen(path) >= sizeof(panel->path)) { errno=ENAMETOOLONG; return -1; }
+    PanelProp next={.sort_order=panel->sort_order, .archive_root=archive_root};
+    strcpy(next.path, path);
+    if (update_panel_files(&next) < 0) return -1;
+    sort_file_nodes(&next.files, next.sort_order);
+    free_file_nodes(panel->files);
+    *panel=next;
+    return 0;
+}
+
 int change_panel_directory(PanelProp *panel, const char *path)
 {
     char input[CMD_MAX];
     const char *base=path[0] == '~' && (!path[1] || path[1] == '/') ? getenv("HOME") : NULL;
     int length=base ? snprintf(input, sizeof(input), "%s%s", base, path+1) :
         snprintf(input, sizeof(input), "%s%s%s", path[0] == '/' ? "" : panel->path,
-            path[0] == '/' ? "" : "/", path);
+            path[0] == '/' || !strcmp(panel->path, "/") ? "" : "/", path);
     if (length < 0 || length >= sizeof(input)) { errno=ENAMETOOLONG; return -1; }
+    int archived=archive_directory(panel, input);
+    if (archived) return archived < 0 ? -1 : 0;
     char *resolved=realpath(input, NULL);
     if (!resolved) return -1;
-    if (strlen(resolved) >= sizeof(panel->path)) { free(resolved); errno=ENAMETOOLONG; return -1; }
-    if (access(resolved, R_OK|X_OK) != 0) { int error=errno; free(resolved); errno=error; return -1; }
-    PanelProp next={.sort_order=panel->sort_order};
-    strcpy(next.path, resolved);
+    int result=access(resolved, R_OK|X_OK);
+    if (!result) result=set_panel_directory(panel, resolved, 0);
     free(resolved);
-    if (update_panel_files(&next) < 0) return -1;
-    sort_file_nodes(&next.files, next.sort_order);
-    free_file_nodes(panel->files);
-    *panel=next;
-    return 0;
+    return result;
 }
 
 void dive_into_directory(FileNode *current) {

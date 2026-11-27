@@ -1,6 +1,7 @@
 #include "includes.h"
 #include "types.h"
 #include "globals.h"
+#include "archive.h"
 
 // Scan once for progress totals, then perform the requested operation on the same selection.
 void run_file_operation(OperationFunc operation, char *target)
@@ -12,9 +13,30 @@ void run_file_operation(OperationFunc operation, char *target)
     panel_mass_action(operation, target, &context);
 }
 
+// Reuse file operations for staged archive transfers without changing either panel.
+int run_path_operation(OperationFunc operation, const char *source, const char *target, int moving)
+{
+    operationContext context={.confirm_all_yes=operation == delete_operation, .moving=moving};
+    WINDOW *saved_screen=dupwin(newscr);
+    create_progress_dialog(1);
+    int result=recursive_operation(source, "", &context, countstats_operation);
+    if (result == OPERATION_OK)
+    {
+        context.current_items=context.keep_item_selected=0;
+        result=recursive_operation(source, target, &context, operation);
+        if (result == OPERATION_OK && context.keep_item_selected) result=OPERATION_SKIP;
+    }
+    update_progress_dialog_delta(NULL, 0, 0, NULL);
+    delwin(progress);
+    overwrite(saved_screen, newscr);
+    delwin(saved_screen);
+    wrefresh(newscr);
+    return result;
+}
+
 
 // Share overwrite choices across regular files, symbolic links and renames.
-static int confirm_overwrite(const char *target, operationContext *context)
+int confirm_file_overwrite(const char *target, operationContext *context)
 {
     if (context->confirm_all_no) return OPERATION_SKIP;
     if (context->confirm_all_yes) return OPERATION_OK;
@@ -178,7 +200,7 @@ void change_file_permissions(FileNode *current)
     }
 }
 
-static int prepare_operation_paths(const char *directory, const char *name, const char *target,
+int panel_transfer_path(const char *directory, const char *name, const char *target,
     int count, char *source_path, char *target_path)
 {
     if (operation_path(source_path, directory, name) != 0) return -1;
@@ -282,7 +304,7 @@ int panel_mass_action(OperationFunc operation, char *tgt, operationContext *cont
             context->keep_item_selected = 0;
             int prepared;
             do {
-                prepared=prepare_operation_paths(active_panel->path, current->name, tgt,
+                prepared=panel_transfer_path(active_panel->path, current->name, tgt,
                     initial_num_selected, source_path, target_path);
                 if (prepared) err=operation_error("Cannot prepare source or target path", context);
             } while (prepared && err == OPERATION_RETRY);
@@ -574,7 +596,7 @@ int copy_operation(const char *src, const char *tgt, operationContext *context) 
                 int tgt_fd = open(tgt, O_WRONLY | O_CREAT | O_EXCL, statbufsrc.st_mode);
                 if (tgt_fd == -1) {
                     if (errno == EEXIST) {
-                        int decision=confirm_overwrite(tgt, context);
+                        int decision=confirm_file_overwrite(tgt, context);
                         if (decision != OPERATION_OK) { close(src_fd); return decision; }
                         tgt_fd=open(tgt, O_WRONLY | O_CREAT, statbufsrc.st_mode);
                         if (tgt_fd == -1) {
@@ -682,7 +704,7 @@ int copy_operation(const char *src, const char *tgt, operationContext *context) 
                 buffer[len] = '\0';
 
                 if (target_exists) {
-                    int decision=confirm_overwrite(tgt, context);
+                    int decision=confirm_file_overwrite(tgt, context);
                     if (decision != OPERATION_OK) return decision;
                     if (unlink(tgt) == -1) {
                         snprintf(errmsg, sizeof(errmsg), "Failed to remove existing target file\n%s", tgt);
@@ -753,7 +775,7 @@ int move_operation(const char *src, const char *tgt, operationContext *context) 
         }
         if (ret != 0 && errno == EEXIST)
         {
-            int decision=confirm_overwrite(tgt, context);
+            int decision=confirm_file_overwrite(tgt, context);
             if (decision != OPERATION_OK) return decision;
             ret=rename(src, tgt);
         }

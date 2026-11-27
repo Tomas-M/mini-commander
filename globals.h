@@ -48,7 +48,12 @@ void command_history_move(int direction);
 void command_history_free(void);
 int command_cd(const char *command);
 void display_line(WINDOW *win, file_lines *line, int max_x, int current_col, int editor_mode, int show_tabs, int syntax, off_t mark_start, off_t mark_end);
-int view_edit_file(char *filename, int editor_mode);
+typedef struct {
+    const char *label;
+    int (*commit)(void *data, const char *filename);
+    void *data;
+} EditorTarget;
+int view_edit_file(const char *filename, int editor_mode, const EditorTarget *target);
 int file_has_extension(const char *filename, const char *extensions[]);
 void dive_into_directory(FileNode *current);
 int change_panel_directory(PanelProp *panel, const char *path);

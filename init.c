@@ -71,6 +71,16 @@ void init_screen() {
     define_key("\033[15;2~", KEY_SHIFT_F5);
     define_key("\033[17;2~", KEY_SHIFT_F6);
     define_key("\033[18;2~", KEY_SHIFT_F7);
+    // CSI-u and xterm extended keyboard modes can report Shift separately.
+    define_key("\033[102;5u", KEY_CTRL_F);
+    define_key("\033[70;5u", KEY_CTRL_F);
+    define_key("\033[27;5;102~", KEY_CTRL_F);
+    define_key("\033[27;5;70~", KEY_CTRL_F);
+    define_key("\033[102;6u", KEY_CTRL_F);
+    define_key("\033[102:70;6u", KEY_CTRL_F);
+    define_key("\033[70;6u", KEY_CTRL_F);
+    define_key("\033[27;6;102~", KEY_CTRL_F);
+    define_key("\033[27;6;70~", KEY_CTRL_F);
     noecho();
     curs_set(1);
 

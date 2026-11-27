@@ -4,6 +4,8 @@
 #include <sys/file.h>
 
 static const char tab_marker[]="<--->";
+static const char default_block_path[]="~/.local/share/mc/mcedit/mcedit.clip";
+static const off_t editor_limit=(off_t)4*1024*1024*1024;
 
 typedef struct {
     int row, byte, top, left;
@@ -50,56 +52,6 @@ static int write_all(int fd, const char *data, size_t length)
     }
     return 0;
 }
-
-// Save through symlinks and preserve ownership and permissions when replacing the target.
-int write_file_lines(const char *filename, file_lines *lines)
-{
-    char *target=realpath(filename, NULL);
-    if (!target) return -1;
-    struct stat original;
-    if (stat(target, &original) != 0)
-    {
-        free(target);
-        return -1;
-    }
-
-    char temp_filename[strlen(target)+11];
-    snprintf(temp_filename, sizeof(temp_filename), "%s.tmpXXXXXX", target);
-    int fd=mkstemp(temp_filename);
-    if (fd == -1)
-    {
-        free(target);
-        return -1;
-    }
-
-    int error=0;
-    for (file_lines *current=lines; current; current=current->next)
-    {
-        if (write_all(fd, current->line, current->line_length) != 0 ||
-            (current->next && write_all(fd, "\n", 1) != 0))
-        {
-            error=errno;
-            break;
-        }
-    }
-
-    // Apply the mode after ownership and data changes, which can clear special mode bits.
-    if (!error && fchown(fd, original.st_uid, original.st_gid) != 0) error=errno;
-    if (!error && fchmod(fd, original.st_mode & 07777) != 0) error=errno;
-    if (!error && fsync(fd) != 0) error=errno;
-    if (close(fd) != 0 && !error) error=errno;
-    if (!error && rename(temp_filename, target) != 0) error=errno;
-    free(target);
-    if (error)
-    {
-        unlink(temp_filename);
-        errno=error;
-        return -1;
-    }
-    return 0;
-}
-
-
 
 // Release a complete list or a partially constructed edit.
 void free_file_lines(file_lines *head) {
@@ -152,7 +104,6 @@ static file_lines *load_file_lines(const char *filename, off_t *num_lines, off_t
     struct stat statbuf;
     if (fstat(fd, &statbuf) != 0) { close(fd); return NULL; }
     *num_bytes=statbuf.st_size;
-    const off_t editor_limit=(off_t)4*1024*1024*1024;
     const off_t warning_size=(off_t)64*1024*1024;
     if (statbuf.st_size < 0 || (uintmax_t)statbuf.st_size > SIZE_MAX ||
         (editor_mode && statbuf.st_size > editor_limit))
@@ -207,6 +158,58 @@ static file_lines *line_at_position(file_lines *line, off_t *position, int *row)
     return line;
 }
 
+// Save exact bytes atomically, preserving the metadata and symlinks of existing files.
+static int write_file_range(const char *filename, file_lines *lines, off_t start, off_t length, int allow_create)
+{
+    char *target=realpath(filename, NULL);
+    int existing=target != NULL, error=0;
+    struct stat original;
+    if (existing)
+    {
+        if (stat(target, &original) != 0) error=errno;
+        else if (!S_ISREG(original.st_mode)) error=EINVAL;
+    }
+    else
+    {
+        if (!allow_create || errno != ENOENT) return -1;
+        target=strdup(filename);
+        if (!target) return -1;
+    }
+
+    const char *slash=strrchr(target, '/');
+    size_t prefix=slash ? slash-target+1 : 0;
+    char temp[prefix+sizeof(".mc-edit-XXXXXX")];
+    snprintf(temp, sizeof(temp), "%.*s.mc-edit-XXXXXX", (int)prefix, target);
+    int fd=error ? -1 : mkstemp(temp);
+    if (fd < 0 && !error) error=errno;
+    if (!error)
+    {
+        file_lines *line=line_at_position(lines, &start, NULL);
+        for (; length; line=line->next)
+        {
+            int bytes=line->line_length-start;
+            if (bytes > length) bytes=length;
+            if (write_all(fd, line->line+start, bytes) != 0) { error=errno; break; }
+            length-=bytes;
+            if (!length) break;
+            if (write_all(fd, "\n", 1) != 0) { error=errno; break; }
+            length--;
+            start=0;
+        }
+        // Apply the mode after ownership and data changes, which can clear special mode bits.
+        if (!error && existing && fchown(fd, original.st_uid, original.st_gid) != 0) error=errno;
+        if (!error && existing && fchmod(fd, original.st_mode & 07777) != 0) error=errno;
+        if (!error && fsync(fd) != 0) error=errno;
+        if (close(fd) != 0 && !error) error=errno;
+        if (!error && (existing ? rename(temp, target) : rename_no_replace(temp, target)) != 0) error=errno;
+        if (error) unlink(temp);
+    }
+    free(target);
+    if (!error) return 0;
+    errno=error;
+    return -1;
+}
+
 // Copy a half-open byte range, including embedded NULs and line separators.
 static void copy_text_range(file_lines *lines, off_t start, off_t end, char *text)
 {
@@ -232,7 +235,9 @@ static int replace_text_range(file_lines *lines, off_t start, off_t end, const c
 {
     file_lines *first=line_at_position(lines, &start, NULL);
     file_lines *last=line_at_position(lines, &end, NULL);
-    size_t total=start+length+last->line_length-end;
+    size_t retained=start+last->line_length-end;
+    if (length >= SIZE_MAX-retained) { errno=EFBIG; return -1; }
+    size_t total=retained+length;
     char *data=malloc(total+1);
     if (!data) return -1;
     memcpy(data, first->line, start);
@@ -430,10 +435,61 @@ static int text_matches(const char *text, int length, const char *pattern)
 }
 
 // A virtual file is saved only when its external writeback also succeeds.
-static int save_editor_file(const char *filename, file_lines *lines, const EditorTarget *target)
+static int save_editor_file(const char *filename, file_lines *lines, off_t length, const EditorTarget *target)
 {
-    if (write_file_lines(filename, lines) != 0) return -1;
+    if (write_file_range(filename, lines, 0, length, 0) != 0) return -1;
     return target && target->commit ? target->commit(target->data, filename) : 0;
+}
+
+// Expand the clipboard shortcut and keep paths in an archive relative to its disk directory.
+static int resolve_block_path(const char *name, char *path)
+{
+    int length;
+    if (name[0] == '~' && name[1] == '/')
+    {
+        const char *home=getenv("HOME");
+        if ((!home || !*home) && pw) home=pw->pw_dir;
+        if (!home || home[0] != '/') { errno=ENOENT; return -1; }
+        length=snprintf(path, CMD_MAX, "%s%s", home, name+1);
+    }
+    else if (name[0] != '/' && active_panel->archive_root)
+    {
+        const char *directory=active_panel->path;
+        const char *slash=memrchr(directory, '/', active_panel->archive_root);
+        length=snprintf(path, CMD_MAX, "%.*s/%s", (int)(slash-directory), directory, name);
+    }
+    else { strcpy(path, name); return 0; }
+    if (length >= 0 && length < CMD_MAX) return 0;
+    errno=ENAMETOOLONG;
+    return -1;
+}
+
+// Read the whole insertion before modifying the editor or its undo history.
+static char *read_insert_file(const char *path, off_t document_size, size_t *length)
+{
+    int fd=open(path, O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat info;
+    int error=0;
+    if (fstat(fd, &info) != 0) error=errno;
+    else if (!S_ISREG(info.st_mode)) error=EINVAL;
+    else if (info.st_size < 0 || info.st_size > editor_limit-document_size ||
+        (uintmax_t)(document_size+info.st_size) > SIZE_MAX) error=EFBIG;
+    size_t size=error ? 0 : info.st_size;
+    char *data=error ? NULL : malloc(size ? size : 1);
+    if (!data && !error) error=errno;
+    for (size_t offset=0; !error && offset < size;)
+    {
+        size_t remaining=size-offset;
+        ssize_t count=read(fd, data+offset, remaining > SSIZE_MAX ? SSIZE_MAX : remaining);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) { error=count < 0 ? errno : EIO; break; }
+        offset+=count;
+    }
+    if (close(fd) != 0 && !error) error=errno;
+    if (error) { free(data); errno=error; return NULL; }
+    *length=size;
+    return data;
 }
 
 // Keep each path on one line, including names with literal backslashes or line breaks.
@@ -615,6 +671,8 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
     mmask_t saved_mousemask=0;
     int saved_mouseinterval=0, pressed_button=0;
     char find_str[CMD_MAX] = {0};
+    char block_path[CMD_MAX];
+    strcpy(block_path, default_block_path);
     const char *editor_buttons[]={"Save", "Mark", "", "Copy", "Move", "Search", "Delete", "HideTabs", "Quit"};
     const char *viewer_buttons[]={"", "Quit", "", "", "", "Search", "", "", "Quit"};
     const char **buttons=editor_mode ? editor_buttons : viewer_buttons;
@@ -816,6 +874,38 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
                 }
                 else { mark_start=position; mark_end=-1; }
                 break;
+            case 6: // Ctrl+f and Ctrl+Shift+f in legacy terminal input.
+            case KEY_CTRL_F:
+            case KEY_SHIFT_F5:
+            {
+                if (!editor_mode) break;
+                int saving=input != KEY_SHIFT_F5;
+                if (saving && (selected_start < 0 || selected_start == selected_end)) break;
+                char name[CMD_MAX], path[CMD_MAX];
+                strcpy(name, block_path);
+                if (show_file_name_dialog(saving ? "Save block" : "Insert file", name) != 1 || !*name) break;
+                strcpy(block_path, name);
+                int error=resolve_block_path(name, path) == 0 ? 0 : errno;
+                if (!error && saving)
+                {
+                    if (!strcmp(name, default_block_path))
+                    {
+                        char *slash=strrchr(path, '/');
+                        *slash='\0';
+                        error=mkdir_recursive(path, 0700);
+                        *slash='/';
+                    }
+                    if (!error && write_file_range(path, lines, selected_start, selected_end-selected_start, 1) != 0)
+                        error=errno;
+                }
+                else if (!error)
+                {
+                    insert=block=read_insert_file(path, num_bytes, &insert_length);
+                    if (!block) error=errno;
+                }
+                if (error) show_errormsg(SPRINTF("Cannot %s:\n%s\n%s", saving ? "save block" : "insert file", name, strerror(error)));
+                break;
+            }
             case KEY_F(5):
             case KEY_F(6):
             case KEY_F(8):
@@ -865,7 +955,7 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
                 {
                     int button=show_dialog(SPRINTF("File %s was modified.\nSave before close?", label), (char *[]) {"Yes", "No", "Cancel", NULL}, 2, NULL, 0, 0, 0);
                     if (button != 1 && button != 2) break;
-                    if (button == 1 && save_editor_file(filename, lines, target) != 0)
+                    if (button == 1 && save_editor_file(filename, lines, num_bytes, target) != 0)
                     {
                         show_errormsg(SPRINTF("Cannot save file:\n%s\n%s", label, strerror(errno)));
                         break;
@@ -876,7 +966,7 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
             case KEY_F(2):
                 if (editor_mode && show_dialog(SPRINTF("Confirm save file:\n%s", label), (char *[]) {"Save", "Cancel", NULL}, 0, NULL, 0, 0, 0) == 1)
                 {
-                    if (save_editor_file(filename, lines, target) != 0)
+                    if (save_editor_file(filename, lines, num_bytes, target) != 0)
                         show_errormsg(SPRINTF("Cannot save file:\n%s\n%s", label, strerror(errno)));
                     else { saved_revision=revision; is_modified=0; }
                 }

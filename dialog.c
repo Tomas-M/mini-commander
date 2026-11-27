@@ -61,8 +61,8 @@ void show_shadow(WINDOW *win) {
 }
 
 
-// Function to create a dialog window with a title, buttons, and an optional text prompt
-WINDOW *create_dialog(char *title, char *buttons[], int prompt_is_present, int is_danger, int vertical_buttons) {
+// Create a dialog with a message, buttons, and an optional prompt and frame title.
+static WINDOW *create_dialog(const char *heading, char *title, char *buttons[], int prompt_is_present, int is_danger, int vertical_buttons) {
     int max_y, max_x;
     getmaxyx(stdscr, max_y, max_x);
 
@@ -102,6 +102,7 @@ WINDOW *create_dialog(char *title, char *buttons[], int prompt_is_present, int i
         }
     }
 
+    if (heading && width < 70) width=70;
     width = width + 2;
 
     int height = (prompt_is_present ? 6 : 5) + lines(title) + 1;
@@ -132,6 +133,13 @@ WINDOW *create_dialog(char *title, char *buttons[], int prompt_is_present, int i
     show_shadow(win);
 
     draw_dialog_frame(win, height-4-(vertical_buttons ? total_buttons-1 : 0));
+    if (heading) {
+        int title_x=(width-text_column(heading, strlen(heading), 1)-2)/2;
+        if (title_x < 2) title_x=2;
+        wattrset(win, A_BOLD | COLOR_PAIR(COLOR_BLUE_ON_WHITE));
+        draw_text(win, 1, title_x, SPRINTF(" %s ", heading), 0, width-title_x-2);
+        wattrset(win, COLOR_PAIR(COLOR_BLACK_ON_WHITE));
+    }
     draw_dialog_text(win, 2, title);
 
     return win;
@@ -207,7 +215,9 @@ void dialog_restore_screen() {
 }
 
 
-int show_dialog(char *title, char *buttons[], int selected, char *prompt, int is_danger, int vertical_buttons, int edit_prompt) {
+// Share prompt editing and button handling between message and named input dialogs.
+static int run_dialog(const char *heading, char *title, char *buttons[], int selected, char *prompt,
+    int is_danger, int vertical_buttons, int edit_prompt) {
     int prompt_is_present = prompt ? 1 : 0;
     int editing_prompt = prompt ? 1 : 0;
     // Combine quick press/release pairs even when the editor requests raw drag events.
@@ -219,7 +229,7 @@ int show_dialog(char *title, char *buttons[], int selected, char *prompt, int is
 
     dialog_save_screen();
 
-    WINDOW *win = create_dialog(title, buttons, prompt_is_present, is_danger, vertical_buttons);
+    WINDOW *win = create_dialog(heading, title, buttons, prompt_is_present, is_danger, vertical_buttons);
     if (!win) {
         mouseinterval(saved_mouseinterval);
         dialog_restore_screen();
@@ -417,6 +427,16 @@ int show_dialog(char *title, char *buttons[], int selected, char *prompt, int is
     }
 }
 
+int show_dialog(char *title, char *buttons[], int selected, char *prompt, int is_danger, int vertical_buttons, int edit_prompt)
+{
+    return run_dialog(NULL, title, buttons, selected, prompt, is_danger, vertical_buttons, edit_prompt);
+}
+
+// Start with the suggested path selected for easy replacement.
+int show_file_name_dialog(const char *heading, char *path)
+{
+    return run_dialog(heading, "Enter file name:", (char *[]){"OK", "Cancel", NULL}, 0, path, 0, 0, 0);
+}
 
 void show_errormsg(char * msg) {
     show_dialog(msg, (char *[]) {"OK", NULL}, 0, NULL, 1, 0, 0);

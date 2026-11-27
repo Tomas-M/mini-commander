@@ -772,6 +772,19 @@ int copy_operation(const char *src, const char *tgt, operationContext *context) 
     return 0;
 }
 
+// Prefer atomic no-replace without requiring recent libc or kernel headers.
+int rename_no_replace(const char *src, const char *tgt)
+{
+#if defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, tgt, RENAME_NOREPLACE) == 0) return 0;
+    int unsupported=errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP;
+    if (!unsupported) return -1;
+#endif
+    // Another process may create the target after the fallback check.
+    struct stat info;
+    if (lstat(tgt, &info) == 0) { errno=EEXIST; return -1; }
+    return errno == ENOENT ? rename(src, tgt) : -1;
+}
 
 int move_operation(const char *src, const char *tgt, operationContext *context) {
     int ret = OPERATION_RETRY;
@@ -784,20 +797,7 @@ int move_operation(const char *src, const char *tgt, operationContext *context) 
     }
 
     while (ret == OPERATION_RETRY) {
-        // Prefer atomic no-replace without requiring recent glibc or kernel headers.
-        ret=-1;
-        errno=ENOSYS;
-#if defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
-        ret=syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, tgt, RENAME_NOREPLACE);
-#endif
-        int rename_unsupported=errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP;
-        if (ret != 0 && rename_unsupported)
-        {
-            // Portable fallback: another process can create the target after this check.
-            struct stat target_stat;
-            if (lstat(tgt, &target_stat) == 0) errno=EEXIST;
-            else if (errno == ENOENT) ret=rename(src, tgt);
-        }
+        ret=rename_no_replace(src, tgt);
         if (ret != 0 && errno == EEXIST)
         {
             int decision=confirm_file_overwrite(tgt, context);

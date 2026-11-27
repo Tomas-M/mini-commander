@@ -27,6 +27,10 @@ slax.org
   Drag with the left mouse button to select a block without scrolling the view;
   the cursor follows the drag, and releasing the button fixes the selection.
   A plain click moves the cursor and clears the existing selection.
+- **Save and insert blocks:** `Ctrl+f` or `Ctrl+F` saves the selected block to a
+  file. `Shift+F5` inserts a file at the cursor and supports undo. Both dialogs
+  suggest `~/.local/share/mc/mcedit/mcedit.clip` and share the last confirmed
+  path until the editor closes.
 - **Contextual function keys:** the bottom bar follows the active panel, viewer,
   or editor. `F7` searches in the viewer and editor; `Shift+F7` finds the next match.
   Click a labeled button in this bar to invoke the same action as its function key.

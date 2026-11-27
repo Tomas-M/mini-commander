@@ -6,6 +6,7 @@
 #define KEY_ALT_p        0x1001
 #define KEY_ALT_n        0x1002
 #define KEY_ALT_g        0x1003
+#define KEY_CTRL_F       0x1004
 #define KEY_SHIFT_F5     KEY_F(17)
 #define KEY_SHIFT_F6     KEY_F(18)
 #define KEY_SHIFT_F7     KEY_F(19)

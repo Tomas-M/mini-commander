@@ -830,6 +830,16 @@ int move_operation(const char *src, const char *tgt, operationContext *context) 
 
 
 
+// Another caller may create the directory between the check and mkdir.
+static int mkdir_if_missing(const char *path, mode_t mode)
+{
+    if (mkdir(path, mode) == 0) return 0;
+    int error=errno;
+    struct stat st;
+    if (error == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return 0;
+    return error;
+}
+
 int mkdir_recursive(const char *path, mode_t mode) {
     struct stat st;
     if (!path || !path[0]) return ENOENT;
@@ -847,37 +857,26 @@ int mkdir_recursive(const char *path, mode_t mode) {
     }
 
     // try mkdir directly, if OK return
-    if (mkdir(path, mode) == 0) return 0;
-    if (errno != ENOENT) return errno;
+    int error=mkdir_if_missing(path, mode);
+    if (error != ENOENT) return error;
 
     // Keep the complete requested path when creating missing parent directories.
     char *tmp=strdup(path);
     if (!tmp) return errno;
     size_t len=strlen(tmp);
     while (len > 1 && tmp[len-1] == '/') tmp[--len]='\0';
-    int error=0;
+    error=0;
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
-            if (stat(tmp, &st) != 0) {
-                if (errno == ENOENT) {
-                    if (mkdir(tmp, mode) != 0) {
-                        error=errno;
-                        break;
-                    }
-                } else {
-                    error=errno;
-                    break;
-                }
-            } else if (!S_ISDIR(st.st_mode)) {
-                error=ENOTDIR;
-                break;
-            }
+            if (stat(tmp, &st) != 0) error=errno == ENOENT ? mkdir_if_missing(tmp, mode) : errno;
+            else if (!S_ISDIR(st.st_mode)) error=ENOTDIR;
             *p = '/';
+            if (error) break;
         }
     }
 
-    if (!error && mkdir(tmp, mode) != 0) error=errno;
+    if (!error) error=mkdir_if_missing(tmp, mode);
     free(tmp);
     return error;
 }

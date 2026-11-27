@@ -1,6 +1,7 @@
 #include "includes.h"
 #include "types.h"
 #include "globals.h"
+#include <sys/file.h>
 
 static const char tab_marker[]="<--->";
 
@@ -435,6 +436,170 @@ static int save_editor_file(const char *filename, file_lines *lines, const Edito
     return target && target->commit ? target->commit(target->data, filename) : 0;
 }
 
+// Keep each path on one line, including names with literal backslashes or line breaks.
+static char *filepos_key(const char *path)
+{
+    while (path[0] == '/' && path[1] == '/') path++;
+    char *key=malloc(2*strlen(path)+1);
+    if (!key) return NULL;
+    char *out=key;
+    for (; *path; path++)
+        switch (*path)
+        {
+            case '\\': *out++='\\'; *out++='\\'; break;
+            case '\n': *out++='\\'; *out++='n'; break;
+            case '\r': *out++='\\'; *out++='r'; break;
+            default: *out++=*path; break;
+        }
+    *out='\0';
+    return key;
+}
+
+// The last space separates the path from its coordinates.
+static const char *filepos_fields(const char *record, const char *key)
+{
+    const char *space=strrchr(record, ' ');
+    if (!space || (size_t)(space-record) != strlen(key) || memcmp(record, key, space-record)) return NULL;
+    return space+1;
+}
+
+// Read decimal coordinates without narrowing or accepting partial numbers.
+static const char *filepos_values(const char *fields, long long values[3])
+{
+    for (int i=0; i<3; i++)
+    {
+        if (*fields < '0' || *fields > '9') return NULL;
+        char *end;
+        errno=0;
+        values[i]=strtoll(fields, &end, 10);
+        if (errno == ERANGE) return NULL;
+        if (i == 2) return strchr(";\r\n", *end) ? end : NULL;
+        if (*end != ';') return NULL;
+        fields=end+1;
+    }
+    return NULL;
+}
+
+// A history file must be a regular file so opening the editor cannot block on a pipe.
+static FILE *open_filepos(const char *path)
+{
+    int fd=open(path, O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat info;
+    FILE *file=NULL;
+    if (fstat(fd, &info) == 0)
+    {
+        if (S_ISREG(info.st_mode)) file=fdopen(fd, "r");
+        else errno=EINVAL;
+    }
+    if (file) return file;
+    int error=errno;
+    close(fd);
+    errno=error;
+    return NULL;
+}
+
+// Prefer the exact byte offset when it still identifies a character on the saved line.
+static void load_file_position(const char *path, const char *key, file_lines *lines, off_t count,
+    int tab_width, int *row, int *byte)
+{
+    FILE *file=open_filepos(path);
+    if (!file) return;
+    char *record=NULL;
+    size_t capacity=0;
+    while (getline(&record, &capacity, file) >= 0)
+    {
+        const char *fields=filepos_fields(record, key);
+        long long values[3];
+        if (!fields || !filepos_values(fields, values) || values[0] == 0) continue;
+        off_t line_number=values[0] < count ? values[0] : count;
+        *row=line_number > INT_MAX ? INT_MAX-1 : (int)line_number-1;
+        off_t start;
+        file_lines *line=line_at_row(lines, *row, &start);
+        int column=values[1] > INT_MAX ? INT_MAX : (int)values[1];
+        *byte=text_offset(line->line, line->line_length, column, tab_width);
+        long long offset=values[2]-start;
+        int saved_line_exists=values[0] == (long long)*row+1;
+        int offset_in_line=offset >= 0 && offset <= line->line_length;
+        if (saved_line_exists && offset_in_line && offset != *byte)
+        {
+            int next=0;
+            while (next < offset) next=text_next(line->line, line->line_length, next);
+            if (next == offset) *byte=next;
+        }
+        break;
+    }
+    free(record);
+    fclose(file);
+}
+
+// Replace this path's record and preserve other paths and existing bookmark fields.
+static int update_filepos(FILE *old, FILE *file, const char *key, int line, int column, off_t position)
+{
+    char *record=NULL;
+    size_t capacity=0;
+    ssize_t length;
+    int found=0, newline=1, ok=1;
+    while (ok && old && (length=getline(&record, &capacity, old)) >= 0)
+    {
+        const char *fields=filepos_fields(record, key);
+        if (fields)
+        {
+            if (found) continue;
+            found=1;
+            const char *suffix=filepos_values(fields, (long long[3]){0});
+            if (!suffix || *suffix != ';') suffix="";
+            ok=fprintf(file, "%s %d;%d;%lld%.*s\n", key, line, column, (long long)position,
+                (int)strcspn(suffix, "\r\n"), suffix) >= 0;
+            newline=1;
+        }
+        else
+        {
+            ok=fwrite(record, 1, length, file) == (size_t)length;
+            newline=record[length-1] == '\n';
+        }
+    }
+    if (old && (!feof(old) || ferror(old))) ok=0;
+    if (ok && !found)
+        ok=fprintf(file, "%s%s %d;%d;%lld\n", newline ? "" : "\n", key, line, column, (long long)position) >= 0;
+    free(record);
+    return ok;
+}
+
+// Serialize updates on the directory and publish a complete replacement with rename.
+static void save_file_position(char *path, const char *key, int line, int column, off_t position)
+{
+    char *slash=strrchr(path, '/');
+    *slash='\0';
+    mkdir_recursive(path, 0700);
+    int directory=open(path, O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    *slash='/';
+    if (directory < 0) return;
+    if (flock(directory, LOCK_EX) == 0)
+    {
+        FILE *old=open_filepos(path);
+        if (old || errno == ENOENT)
+        {
+            char temp[strlen(path)+sizeof(".XXXXXX")];
+            snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
+            int fd=mkstemp(temp);
+            if (fd >= 0)
+            {
+                FILE *file=fdopen(fd, "w");
+                if (file)
+                {
+                    int ok=update_filepos(old, file, key, line, column, position);
+                    if (fclose(file) == 0 && ok) rename(temp, path);
+                }
+                else close(fd);
+                unlink(temp);
+            }
+        }
+        if (old) fclose(old);
+    }
+    close(directory);
+}
+
 int view_edit_file(const char *filename, int editor_mode, const EditorTarget *target) {
     const char *label=target ? target->label : filename;
     int max_y, max_x;
@@ -494,8 +659,16 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
     // Extract file extension
     const char *file_type = strrchr(filename, '.');  // find last '.' in filename
 
+    int cursor_byte=0;
+    char position_file[CMD_MAX], *position_key=NULL;
     if (editor_mode)
     {
+        const char *home=getenv("HOME");
+        if (home && home[0] == '/' && (size_t)snprintf(position_file, sizeof(position_file),
+            "%s/.local/share/mc/filepos", home) < sizeof(position_file))
+            position_key=filepos_key(label);
+        if (position_key)
+            load_file_position(position_file, position_key, lines, num_lines, tab_width, &cursor_row, &cursor_byte);
         if (file_type && (!strcmp(file_type, ".c") || !strcmp(file_type, ".h"))) syntax|=SYNTAX_C;
         if ((file_type && !strcmp(file_type, ".sh")) || (lines->line_length > 3 && !strncmp(lines->line, "#!/", 3))) syntax|=SYNTAX_SHELL;
         // Receive press, drag and release separately; restore panel mouse behavior on exit.
@@ -505,7 +678,7 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
     }
 
     // Byte positions identify edits; terminal columns are derived only for display/navigation.
-    int cursor_byte=0, input=ERR;
+    int input=ERR;
     undo_entry *undo=NULL;
     size_t revision=0, next_revision=0, saved_revision=0;
     while (1)
@@ -698,6 +871,7 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
                         break;
                     }
                 }
+                if (position_key) save_file_position(position_file, position_key, cursor_row+1, column, position);
                 goto close_editor;
             case KEY_F(2):
                 if (editor_mode && show_dialog(SPRINTF("Confirm save file:\n%s", label), (char *[]) {"Save", "Cancel", NULL}, 0, NULL, 0, 0, 0) == 1)
@@ -944,6 +1118,7 @@ int view_edit_file(const char *filename, int editor_mode, const EditorTarget *ta
     }
 
 close_editor:
+    free(position_key);
     while (undo) { undo_entry *previous=undo->next; free(undo); undo=previous; }
     if (editor_mode)
     {

@@ -47,6 +47,10 @@ slax.org
 - **Editor save protection:** prompts before closing unsaved changes, preserves
   file ownership and permissions, and edits through symbolic links while keeping
   the links intact.
+- **Editor cursor history:** closing the editor remembers the cursor for each
+  path in `~/.local/share/mc/filepos`. `F4` restores the position, including for
+  members of archives. Each record contains the path followed by
+  `line;column;byte-offset`, with lines starting at 1 and the other values at 0.
 - **Editor undo:** `Ctrl+U` restores the previous edit, cursor movement, selection,
   or viewport position. History is kept in memory without a fixed limit and is
   released when the editor closes. Movement stores only a small state record;
